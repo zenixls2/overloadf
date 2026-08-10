@@ -1,6 +1,8 @@
+
+
 [![Crates.io](https://img.shields.io/crates/v/overloadf.svg)](https://crates.io/crates/overloadf)
 [![License](https://img.shields.io/crates/l/overloadf)](LICENSE-MIT)
-[![Build Status](https://travis-ci.org/zenixls2/overloadf.svg?branch=master)](https://travis-ci.org/zenixls2/overloadf)
+[![Build Status](https://github.com/zenixls2/overloadf/actions/workflows/rust.yml/badge.svg?branch=master)](https://github.com/zenixls2/overloadf/actions/workflows/rust.yml)
 
 # overloadf version - 0.1.8
 
@@ -310,7 +312,7 @@ assert_eq!(xdd(3_u8), 30_u64);
 
 Licensed under
 
-* MIT license ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licences/MIT)
+* MIT license ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
 
 ### Contribution
 
