@@ -330,6 +330,32 @@
 //! assert_eq!(paired(2_u16, 3_u64, 2_u64), 10_u64);
 //! ```
 //!
+//! Placeholders can also qualify associated functions and constants:
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//!
+//! #[overload(T: u8 | u16)]
+//! fn reset<T: Default>(_value: T) -> T { T::default() }
+//!
+//! struct T;
+//! impl T { const MAX: u32 = 0; }
+//!
+//! #[overload(T: u8 | u16)]
+//! fn maximum(_value: T) -> u32 { T::MAX as u32 }
+//!
+//! #[overload(U: Vec<u8> | (u16, u16))]
+//! fn empty(_value: U) -> U { U::default() }
+//!
+//! assert_eq!(reset(42_u8), 0_u8);
+//! assert_eq!(reset(42_u16), 0_u16);
+//! assert_eq!(maximum(0_u8), 255);
+//! assert_eq!(maximum(0_u16), 65535);
+//! assert_eq!(empty(vec![1_u8]), Vec::<u8>::new());
+//! assert_eq!(empty((1_u16, 2_u16)), (0, 0));
+//! ```
+//!
 //! A conversion following `->` shadows each named argument of that placeholder
 //! before the function body runs. Prefix operators such as `*` and suffix
 //! expressions such as `.clone()` are supported. For references, dereferencing

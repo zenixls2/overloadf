@@ -73,6 +73,30 @@ fn type_name(ty: &Type) -> Option<&Ident> {
 
 struct Substitute<'a>(&'a HashMap<Ident, Type>);
 
+impl Substitute<'_> {
+    fn qualify_path(&self, qself: &mut Option<syn::QSelf>, path: &mut syn::Path) {
+        if qself.is_some() || path.leading_colon.is_some() || path.segments.len() < 2 {
+            return;
+        }
+        let first = path.segments.first().unwrap();
+        if !first.arguments.is_empty() {
+            return;
+        }
+        if let Some(replacement) = self.0.get(&first.ident) {
+            // `<Type>::item` also works for references, tuples and generic types.
+            *qself = Some(syn::QSelf {
+                lt_token: Default::default(),
+                ty: Box::new(replacement.clone()),
+                position: 0,
+                as_token: None,
+                gt_token: Default::default(),
+            });
+            path.segments = path.segments.iter().skip(1).cloned().collect();
+            path.leading_colon = Some(Default::default());
+        }
+    }
+}
+
 impl VisitMut for Substitute<'_> {
     fn visit_type_mut(&mut self, ty: &mut Type) {
         if let Some(replacement) = type_name(ty).and_then(|name| self.0.get(name)) {
@@ -80,6 +104,16 @@ impl VisitMut for Substitute<'_> {
         } else {
             visit_mut::visit_type_mut(self, ty);
         }
+    }
+
+    fn visit_expr_path_mut(&mut self, path: &mut syn::ExprPath) {
+        visit_mut::visit_expr_path_mut(self, path);
+        self.qualify_path(&mut path.qself, &mut path.path);
+    }
+
+    fn visit_type_path_mut(&mut self, path: &mut syn::TypePath) {
+        visit_mut::visit_type_path_mut(self, path);
+        self.qualify_path(&mut path.qself, &mut path.path);
     }
 }
 
@@ -204,5 +238,29 @@ impl TypeVariants {
             functions.push(function);
         }
         Ok(functions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substitutes_qualified_type_paths() {
+        let types = HashMap::from([
+            (parse_quote!(T), parse_quote!(Vec<u8>)),
+            (parse_quote!(U), parse_quote!(u16)),
+        ]);
+        let mut ty: Type = parse_quote!(T::Associated<U>);
+        Substitute(&types).visit_type_mut(&mut ty);
+        assert_eq!(ty, parse_quote!(<Vec<u8>>::Associated<u16>));
+
+        let mut ty: Type = parse_quote!(<T as Trait<U>>::Associated);
+        Substitute(&types).visit_type_mut(&mut ty);
+        assert_eq!(ty, parse_quote!(<Vec<u8> as Trait<u16>>::Associated));
+
+        let mut ty: Type = parse_quote!(module::T::Associated);
+        Substitute(&types).visit_type_mut(&mut ty);
+        assert_eq!(ty, parse_quote!(module::T::Associated));
     }
 }
