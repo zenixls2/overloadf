@@ -1,5 +1,6 @@
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use syn::parse::{Parse, ParseStream, Result};
 use syn::visit_mut::{self, VisitMut};
@@ -100,9 +101,60 @@ fn type_name(ty: &Type) -> Option<&Ident> {
     None
 }
 
-struct Substitute<'a>(&'a HashMap<Ident, Type>);
+struct Substitute<'a>(&'a HashMap<Ident, Type>, &'a RefCell<Option<syn::Error>>);
 
 impl Substitute<'_> {
+    fn error(&self, error: syn::Error) {
+        let mut errors = self.1.borrow_mut();
+        if let Some(previous) = errors.as_mut() {
+            previous.combine(error);
+        } else {
+            *errors = Some(error);
+        }
+    }
+
+    fn exclude_import(
+        types: &mut HashMap<Ident, Type>,
+        tree: &syn::UseTree,
+        parent: Option<&Ident>,
+    ) {
+        match tree {
+            syn::UseTree::Path(path) => Self::exclude_import(types, &path.tree, Some(&path.ident)),
+            syn::UseTree::Name(name) => {
+                let name = if name.ident == "self" {
+                    parent.unwrap_or(&name.ident)
+                } else {
+                    &name.ident
+                };
+                types.remove(name);
+            }
+            syn::UseTree::Rename(rename) => {
+                types.remove(&rename.rename);
+            }
+            syn::UseTree::Group(group) => {
+                for tree in &group.items {
+                    Self::exclude_import(types, tree, parent);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn macro_placeholder(&self, tokens: TokenStream) -> Option<Ident> {
+        for token in tokens {
+            match token {
+                TokenTree::Ident(name) if self.0.contains_key(&name) => return Some(name),
+                TokenTree::Group(group) => {
+                    if let Some(name) = self.macro_placeholder(group.stream()) {
+                        return Some(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn excluding(&self, generics: &syn::Generics) -> HashMap<Ident, Type> {
         let mut types = self.0.clone();
         for param in generics.type_params() {
@@ -138,6 +190,86 @@ impl Substitute<'_> {
 }
 
 impl VisitMut for Substitute<'_> {
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        let mut types = self.0.clone();
+        for stmt in &block.stmts {
+            if let syn::Stmt::Item(item) = stmt {
+                let name = match item {
+                    syn::Item::Type(item) => &item.ident,
+                    syn::Item::Struct(item) => &item.ident,
+                    syn::Item::Enum(item) => &item.ident,
+                    syn::Item::Union(item) => &item.ident,
+                    syn::Item::Trait(item) => &item.ident,
+                    syn::Item::TraitAlias(item) => &item.ident,
+                    syn::Item::Mod(item) => &item.ident,
+                    syn::Item::ExternCrate(item) => {
+                        item.rename.as_ref().map_or(&item.ident, |(_, name)| name)
+                    }
+                    syn::Item::Use(item) => {
+                        Self::exclude_import(&mut types, &item.tree, None);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                types.remove(name);
+            }
+        }
+        visit_mut::visit_block_mut(&mut Substitute(&types, self.1), block);
+    }
+
+    fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+        use syn::parse::Parser;
+        use syn::punctuated::Punctuated;
+        let Some(name) = self.macro_placeholder(mac.tokens.clone()) else {
+            return;
+        };
+        // Arbitrary macros can interpret their tokens as types, patterns or a DSL.
+        // Only parse arguments of macros with known expression syntax.
+        let expression_macro = mac.path.segments.last().is_some_and(|segment| {
+            matches!(
+                segment.ident.to_string().as_str(),
+                "vec"
+                    | "assert"
+                    | "assert_eq"
+                    | "assert_ne"
+                    | "debug_assert"
+                    | "debug_assert_eq"
+                    | "debug_assert_ne"
+                    | "format"
+                    | "format_args"
+                    | "print"
+                    | "println"
+                    | "eprint"
+                    | "eprintln"
+                    | "dbg"
+                    | "panic"
+                    | "write"
+                    | "writeln"
+            )
+        });
+        if !expression_macro {
+            self.error(syn::Error::new(name.span(), "cannot specialize placeholder in opaque macro arguments; move the typed expression outside the macro"));
+            return;
+        }
+        if let Ok(mut args) =
+            Punctuated::<syn::Expr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
+        {
+            for expr in &mut args {
+                self.visit_expr_mut(expr);
+            }
+            mac.tokens = args.into_token_stream();
+        } else if let Ok(mut args) =
+            Punctuated::<syn::Expr, Token![;]>::parse_separated_nonempty.parse2(mac.tokens.clone())
+        {
+            for expr in &mut args {
+                self.visit_expr_mut(expr);
+            }
+            mac.tokens = args.into_token_stream();
+        } else if let Some(name) = self.macro_placeholder(mac.tokens.clone()) {
+            self.error(syn::Error::new(name.span(), "cannot specialize placeholder in non-expression macro arguments; move the typed expression outside the macro"));
+        }
+    }
+
     fn visit_item_mut(&mut self, item: &mut syn::Item) {
         let generics = match item {
             syn::Item::Fn(item) => &item.sig.generics,
@@ -152,37 +284,37 @@ impl VisitMut for Substitute<'_> {
             _ => return visit_mut::visit_item_mut(self, item),
         };
         let types = self.excluding(generics);
-        visit_mut::visit_item_mut(&mut Substitute(&types), item);
+        visit_mut::visit_item_mut(&mut Substitute(&types, self.1), item);
     }
 
     fn visit_impl_item_fn_mut(&mut self, item: &mut syn::ImplItemFn) {
         let types = self.excluding(&item.sig.generics);
-        visit_mut::visit_impl_item_fn_mut(&mut Substitute(&types), item);
+        visit_mut::visit_impl_item_fn_mut(&mut Substitute(&types, self.1), item);
     }
 
     fn visit_trait_item_fn_mut(&mut self, item: &mut syn::TraitItemFn) {
         let types = self.excluding(&item.sig.generics);
-        visit_mut::visit_trait_item_fn_mut(&mut Substitute(&types), item);
+        visit_mut::visit_trait_item_fn_mut(&mut Substitute(&types, self.1), item);
     }
 
     fn visit_impl_item_type_mut(&mut self, item: &mut syn::ImplItemType) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_impl_item_type_mut(&mut Substitute(&types), item);
+        visit_mut::visit_impl_item_type_mut(&mut Substitute(&types, self.1), item);
     }
 
     fn visit_trait_item_type_mut(&mut self, item: &mut syn::TraitItemType) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_trait_item_type_mut(&mut Substitute(&types), item);
+        visit_mut::visit_trait_item_type_mut(&mut Substitute(&types, self.1), item);
     }
 
     fn visit_impl_item_const_mut(&mut self, item: &mut syn::ImplItemConst) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_impl_item_const_mut(&mut Substitute(&types), item);
+        visit_mut::visit_impl_item_const_mut(&mut Substitute(&types, self.1), item);
     }
 
     fn visit_trait_item_const_mut(&mut self, item: &mut syn::TraitItemConst) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_trait_item_const_mut(&mut Substitute(&types), item);
+        visit_mut::visit_trait_item_const_mut(&mut Substitute(&types, self.1), item);
     }
 
     fn visit_type_mut(&mut self, ty: &mut Type) {
@@ -199,8 +331,15 @@ impl VisitMut for Substitute<'_> {
     }
 
     fn visit_type_path_mut(&mut self, path: &mut syn::TypePath) {
+        if path.qself.is_none() && path.path.leading_colon.is_none() && path.path.segments.len() > 1
+        {
+            let first = path.path.segments.first().unwrap();
+            if first.arguments.is_empty() && self.0.contains_key(&first.ident) {
+                self.error(syn::Error::new(first.ident.span(), "placeholder-associated types require explicit trait qualification, e.g. <T as Trait>::Associated"));
+                return;
+            }
+        }
         visit_mut::visit_type_path_mut(self, path);
-        self.qualify_path(&mut path.qself, &mut path.path);
     }
 }
 
@@ -281,13 +420,20 @@ impl TypeVariants {
                     )
                 })
                 .collect();
+            let errors = RefCell::new(None);
             let input_types = selected
                 .iter()
                 .map(|(name, alternative)| (name.clone(), alternative.ty.clone()))
                 .collect();
             let body_types = selected
                 .iter()
-                .map(|(name, alternative)| (name.clone(), alternative.body_type()))
+                .map(|(name, alternative)| {
+                    let mut ty = alternative.body_type();
+                    if alternative.result_type.is_some() {
+                        Substitute(&input_types, &errors).visit_type_mut(&mut ty);
+                    }
+                    (name.clone(), ty)
+                })
                 .collect();
             let mut function = ast.clone();
             let mut conversions = Vec::new();
@@ -297,14 +443,16 @@ impl TypeVariants {
                         type_name(&argument.ty).and_then(|name| selected.get(name))
                     {
                         if !alternative.operation.is_empty() {
-                            conversions.push(alternative.conversion(&argument.pat)?);
+                            let mut conversion = alternative.conversion(&argument.pat)?;
+                            Substitute(&input_types, &errors).visit_stmt_mut(&mut conversion);
+                            conversions.push(conversion);
                         }
                     }
-                    Substitute(&input_types).visit_type_mut(&mut argument.ty);
+                    Substitute(&input_types, &errors).visit_type_mut(&mut argument.ty);
                     for attr in &mut argument.attrs {
                         if attr.path().is_ident("default") {
                             let mut assign: crate::fn_struct::Assign = attr.parse_args()?;
-                            Substitute(&input_types).visit_expr_mut(&mut assign.right);
+                            Substitute(&input_types, &errors).visit_expr_mut(&mut assign.right);
                             if let syn::Meta::List(list) = &mut attr.meta {
                                 list.tokens = assign.into_token_stream();
                             }
@@ -331,12 +479,15 @@ impl TypeVariants {
                 }
                 function.sig.generics.params.push(parameter);
             }
-            let mut substitute = Substitute(&body_types);
-            substitute.visit_generics_mut(&mut function.sig.generics);
+            let mut substitute = Substitute(&body_types, &errors);
+            Substitute(&input_types, &errors).visit_generics_mut(&mut function.sig.generics);
             substitute.visit_return_type_mut(&mut function.sig.output);
             substitute.visit_block_mut(&mut function.block);
             conversions.append(&mut function.block.stmts);
             function.block.stmts = conversions;
+            if let Some(error) = errors.into_inner() {
+                return Err(error);
+            }
             functions.push(function);
         }
         Ok(functions)
@@ -353,16 +504,17 @@ mod tests {
             (parse_quote!(T), parse_quote!(Vec<u8>)),
             (parse_quote!(U), parse_quote!(u16)),
         ]);
+        let errors = RefCell::new(None);
         let mut ty: Type = parse_quote!(T::Associated<U>);
-        Substitute(&types).visit_type_mut(&mut ty);
-        assert_eq!(ty, parse_quote!(<Vec<u8>>::Associated<u16>));
+        Substitute(&types, &errors).visit_type_mut(&mut ty);
+        assert!(errors.borrow_mut().take().is_some());
 
         let mut ty: Type = parse_quote!(<T as Trait<U>>::Associated);
-        Substitute(&types).visit_type_mut(&mut ty);
+        Substitute(&types, &errors).visit_type_mut(&mut ty);
         assert_eq!(ty, parse_quote!(<Vec<u8> as Trait<u16>>::Associated));
 
         let mut ty: Type = parse_quote!(module::T::Associated);
-        Substitute(&types).visit_type_mut(&mut ty);
+        Substitute(&types, &errors).visit_type_mut(&mut ty);
         assert_eq!(ty, parse_quote!(module::T::Associated));
     }
 }

@@ -353,6 +353,13 @@ assert_eq!(borrowed("hello"), "hello");
 For conversions that return borrowed values, specify the lifetime in the
 input and result types.
 
+Generic bounds apply to input types before conversion. Associated types
+must be explicitly qualified (for example, `<T as Iterator>::Item`).
+Placeholders in expression arguments to common macros such as `vec!` and
+`assert_eq!` are specialized; for other macros, move placeholder-dependent
+expressions outside the macro. Local type declarations and explicit imports
+shadow placeholders within their block.
+
 Lists with different non-singleton lengths are rejected. Raw pointer types
 must use Rust's `*const` or `*mut` syntax, and their dereferencing requires
 an unsafe context.

@@ -417,5 +417,68 @@
 //! fn invalid(a: T, b: V) {}
 //! ```
 
+//! Associated types of placeholders require explicit trait qualification:
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! trait HasAssoc { type Associated; }
+//! impl HasAssoc for u8 { type Associated = u32; }
+//! impl HasAssoc for u16 { type Associated = u64; }
+//! #[overload(T: u8 | u16)]
+//! fn assoc<T: HasAssoc>(_: T, x: <T as HasAssoc>::Associated)
+//!     -> <T as HasAssoc>::Associated { x }
+//! assert_eq!(assoc(0_u8, 1_u32), 1_u32);
+//! assert_eq!(assoc(0_u16, 2_u64), 2_u64);
+//! ```
+//!
+//! ```compile_fail
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! trait HasAssoc { type Associated; }
+//! impl HasAssoc for u8 { type Associated = u32; }
+//! #[overload(T: u8)]
+//! fn assoc<T: HasAssoc>(_: T, x: T::Associated) -> T::Associated { x }
+//! ```
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! struct Value;
+//! impl Value {
+//!     fn convert<T: Default>(self) -> T { T::default() }
+//! }
+//! #[overload(T: u8 | u16, V: Value -> .convert::<T>() => T)]
+//! fn converted(_tag: T, value: V) -> T { value }
+//! assert_eq!(converted(1_u8, Value), 0_u8);
+//! assert_eq!(converted(1_u16, Value), 0_u16);
+//!
+//! trait InputMarker {}
+//! impl InputMarker for &'static str {}
+//! #[overload(T: &'static str -> .len() => usize)]
+//! fn length<T: InputMarker>(value: T) -> T { value }
+//! assert_eq!(length("hello"), 5);
+//! ```
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! #[overload(T: u8 | u16)]
+//! fn pair(value: T) -> Vec<T> {
+//!     let values = vec![value, 0 as T];
+//!     {
+//!         type T = ();
+//!         let _: T = ();
+//!     }
+//!     {
+//!         use std::string::String as T;
+//!         let _: T = T::new();
+//!     }
+//!     values
+//! }
+//! assert_eq!(pair(1_u8), vec![1_u8, 0]);
+//! assert_eq!(pair(2_u16), vec![2_u16, 0]);
+//! ```
+
 pub extern crate overloadf_derive;
 pub use overloadf_derive::overload;
