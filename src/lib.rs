@@ -480,5 +480,65 @@
 //! assert_eq!(pair(2_u16), vec![2_u16, 0]);
 //! ```
 
+//! Nested type alternatives, constructor paths, and local modules:
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! #[overload(T: Vec<U>, U: u8 | u16)]
+//! fn nested<T, U>(value: T, _tag: U) -> T {
+//!     mod inner {
+//!         pub struct T;
+//!         pub fn make() -> T { T }
+//!     }
+//!     let _ = inner::make();
+//!     value
+//! }
+//! assert_eq!(nested(vec![1_u8], 0_u8), vec![1_u8]);
+//! assert_eq!(nested(vec![2_u16], 0_u16), vec![2_u16]);
+//!
+//! struct A { x: u8 }
+//! struct B { x: u8 }
+//! #[overload(T: A | B)]
+//! fn copy(value: T) -> T { T { x: value.x } }
+//! assert_eq!(copy(A { x: 1 }).x, 1);
+//! assert_eq!(copy(B { x: 2 }).x, 2);
+//!
+//! enum E { V(u8) }
+//! #[overload(T: E)]
+//! fn get(T::V(n): T) -> u8 { n }
+//! assert_eq!(get(E::V(3)), 3);
+//!
+//! enum F { V { x: u8 } }
+//! #[overload(T: F)]
+//! fn rebuild(T::V { x }: T) -> T { T::V { x } }
+//! let F::V { x } = rebuild(F::V { x: 4 });
+//! assert_eq!(x, 4);
+//! ```
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! #[overload(T: str | [u8])]
+//! fn size<T: ?Sized>(value: &T) -> usize { std::mem::size_of_val(value) }
+//! assert_eq!(size("abc"), 3);
+//! assert_eq!(size(&[1_u8, 2][..]), 2);
+//! #[overload(T: str)]
+//! fn where_size<T, U: ?Sized>(value: &T, other: &U) -> usize
+//! where T: ?Sized + std::fmt::Debug {
+//!     std::mem::size_of_val(value) + std::mem::size_of_val(other)
+//! }
+//! assert_eq!(where_size("abc", "de"), 5);
+//! ```
+//!
+//! Cyclic type mappings are rejected:
+//!
+//! ```compile_fail
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! #[overload(T: Vec<U>, U: T)]
+//! fn cyclic(value: T) -> T { value }
+//! ```
+
 pub extern crate overloadf_derive;
 pub use overloadf_derive::overload;

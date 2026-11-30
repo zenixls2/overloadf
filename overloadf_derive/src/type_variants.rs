@@ -101,9 +101,58 @@ fn type_name(ty: &Type) -> Option<&Ident> {
     None
 }
 
-struct Substitute<'a>(&'a HashMap<Ident, Type>, &'a RefCell<Option<syn::Error>>);
+struct Substitute<'a>(
+    &'a HashMap<Ident, Type>,
+    &'a RefCell<Option<syn::Error>>,
+    Option<&'a RefCell<Vec<Ident>>>,
+);
 
 impl Substitute<'_> {
+    fn replacement(&self, name: &Ident) -> Option<Type> {
+        let mut ty = self.0.get(name)?.clone();
+        if let Some(stack) = self.2 {
+            if stack.borrow().contains(name) {
+                self.error(syn::Error::new(name.span(), "cyclic overload type mapping"));
+                return None;
+            }
+            stack.borrow_mut().push(name.clone());
+            Substitute(self.0, self.1, self.2).visit_type_mut(&mut ty);
+            stack.borrow_mut().pop();
+        }
+        Some(ty)
+    }
+
+    fn constructor_path(&self, qself: &mut Option<syn::QSelf>, path: &mut syn::Path) {
+        if qself.is_some() || path.leading_colon.is_some() {
+            return;
+        }
+        let first = path.segments.first().unwrap();
+        if !first.arguments.is_empty() {
+            return;
+        }
+        if let Some(replacement) = self.replacement(&first.ident) {
+            if let Type::Path(replacement) = replacement {
+                if replacement.qself.is_none() {
+                    let mut concrete = replacement.path;
+                    for segment in &mut concrete.segments {
+                        if let syn::PathArguments::AngleBracketed(args) = &mut segment.arguments {
+                            args.colon2_token = Some(Default::default());
+                        }
+                    }
+                    concrete
+                        .segments
+                        .extend(path.segments.iter().skip(1).cloned());
+                    *path = concrete;
+                    return;
+                }
+            }
+            self.error(syn::Error::new(
+                first.ident.span(),
+                "overload constructor requires a concrete path type",
+            ));
+        }
+    }
+
     fn error(&self, error: syn::Error) {
         let mut errors = self.1.borrow_mut();
         if let Some(previous) = errors.as_mut() {
@@ -174,11 +223,11 @@ impl Substitute<'_> {
         if !first.arguments.is_empty() {
             return;
         }
-        if let Some(replacement) = self.0.get(&first.ident) {
+        if let Some(replacement) = self.replacement(&first.ident) {
             // `<Type>::item` also works for references, tuples and generic types.
             *qself = Some(syn::QSelf {
                 lt_token: Default::default(),
-                ty: Box::new(replacement.clone()),
+                ty: Box::new(replacement),
                 position: 0,
                 as_token: None,
                 gt_token: Default::default(),
@@ -214,7 +263,7 @@ impl VisitMut for Substitute<'_> {
                 types.remove(name);
             }
         }
-        visit_mut::visit_block_mut(&mut Substitute(&types, self.1), block);
+        visit_mut::visit_block_mut(&mut Substitute(&types, self.1, self.2), block);
     }
 
     fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
@@ -272,6 +321,7 @@ impl VisitMut for Substitute<'_> {
 
     fn visit_item_mut(&mut self, item: &mut syn::Item) {
         let generics = match item {
+            syn::Item::Mod(_) => return,
             syn::Item::Fn(item) => &item.sig.generics,
             syn::Item::Struct(item) => &item.generics,
             syn::Item::Enum(item) => &item.generics,
@@ -284,42 +334,42 @@ impl VisitMut for Substitute<'_> {
             _ => return visit_mut::visit_item_mut(self, item),
         };
         let types = self.excluding(generics);
-        visit_mut::visit_item_mut(&mut Substitute(&types, self.1), item);
+        visit_mut::visit_item_mut(&mut Substitute(&types, self.1, self.2), item);
     }
 
     fn visit_impl_item_fn_mut(&mut self, item: &mut syn::ImplItemFn) {
         let types = self.excluding(&item.sig.generics);
-        visit_mut::visit_impl_item_fn_mut(&mut Substitute(&types, self.1), item);
+        visit_mut::visit_impl_item_fn_mut(&mut Substitute(&types, self.1, self.2), item);
     }
 
     fn visit_trait_item_fn_mut(&mut self, item: &mut syn::TraitItemFn) {
         let types = self.excluding(&item.sig.generics);
-        visit_mut::visit_trait_item_fn_mut(&mut Substitute(&types, self.1), item);
+        visit_mut::visit_trait_item_fn_mut(&mut Substitute(&types, self.1, self.2), item);
     }
 
     fn visit_impl_item_type_mut(&mut self, item: &mut syn::ImplItemType) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_impl_item_type_mut(&mut Substitute(&types, self.1), item);
+        visit_mut::visit_impl_item_type_mut(&mut Substitute(&types, self.1, self.2), item);
     }
 
     fn visit_trait_item_type_mut(&mut self, item: &mut syn::TraitItemType) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_trait_item_type_mut(&mut Substitute(&types, self.1), item);
+        visit_mut::visit_trait_item_type_mut(&mut Substitute(&types, self.1, self.2), item);
     }
 
     fn visit_impl_item_const_mut(&mut self, item: &mut syn::ImplItemConst) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_impl_item_const_mut(&mut Substitute(&types, self.1), item);
+        visit_mut::visit_impl_item_const_mut(&mut Substitute(&types, self.1, self.2), item);
     }
 
     fn visit_trait_item_const_mut(&mut self, item: &mut syn::TraitItemConst) {
         let types = self.excluding(&item.generics);
-        visit_mut::visit_trait_item_const_mut(&mut Substitute(&types, self.1), item);
+        visit_mut::visit_trait_item_const_mut(&mut Substitute(&types, self.1, self.2), item);
     }
 
     fn visit_type_mut(&mut self, ty: &mut Type) {
-        if let Some(replacement) = type_name(ty).and_then(|name| self.0.get(name)) {
-            *ty = replacement.clone();
+        if let Some(replacement) = type_name(ty).and_then(|name| self.replacement(name)) {
+            *ty = replacement;
         } else {
             visit_mut::visit_type_mut(self, ty);
         }
@@ -328,6 +378,30 @@ impl VisitMut for Substitute<'_> {
     fn visit_expr_path_mut(&mut self, path: &mut syn::ExprPath) {
         visit_mut::visit_expr_path_mut(self, path);
         self.qualify_path(&mut path.qself, &mut path.path);
+    }
+
+    fn visit_expr_struct_mut(&mut self, expr: &mut syn::ExprStruct) {
+        visit_mut::visit_expr_struct_mut(self, expr);
+        self.constructor_path(&mut expr.qself, &mut expr.path);
+    }
+
+    fn visit_pat_struct_mut(&mut self, pat: &mut syn::PatStruct) {
+        visit_mut::visit_pat_struct_mut(self, pat);
+        self.constructor_path(&mut pat.qself, &mut pat.path);
+    }
+
+    fn visit_pat_tuple_struct_mut(&mut self, pat: &mut syn::PatTupleStruct) {
+        visit_mut::visit_pat_tuple_struct_mut(self, pat);
+        self.constructor_path(&mut pat.qself, &mut pat.path);
+    }
+
+    fn visit_pat_mut(&mut self, pat: &mut syn::Pat) {
+        if let syn::Pat::Path(path) = pat {
+            visit_mut::visit_expr_path_mut(self, path);
+            self.constructor_path(&mut path.qself, &mut path.path);
+        } else {
+            visit_mut::visit_pat_mut(self, pat);
+        }
     }
 
     fn visit_type_path_mut(&mut self, path: &mut syn::TypePath) {
@@ -344,11 +418,11 @@ impl VisitMut for Substitute<'_> {
 }
 
 impl Alternative {
-    fn body_type(&self) -> Type {
+    fn body_type(&self, input_type: &Type) -> Type {
         if let Some(ty) = &self.result_type {
             return ty.clone();
         }
-        let mut ty = self.ty.clone();
+        let mut ty = input_type.clone();
         let operation = self.operation.to_string();
         let tokens: Vec<_> = self.operation.clone().into_iter().collect();
         if matches!(tokens.as_slice(),
@@ -421,16 +495,26 @@ impl TypeVariants {
                 })
                 .collect();
             let errors = RefCell::new(None);
-            let input_types = selected
+            let raw_types: HashMap<_, _> = selected
                 .iter()
                 .map(|(name, alternative)| (name.clone(), alternative.ty.clone()))
+                .collect();
+            let input_types: HashMap<_, _> = raw_types
+                .keys()
+                .map(|name| {
+                    let stack = RefCell::new(Vec::new());
+                    let ty = Substitute(&raw_types, &errors, Some(&stack))
+                        .replacement(name)
+                        .unwrap();
+                    (name.clone(), ty)
+                })
                 .collect();
             let body_types = selected
                 .iter()
                 .map(|(name, alternative)| {
-                    let mut ty = alternative.body_type();
+                    let mut ty = alternative.body_type(&input_types[name]);
                     if alternative.result_type.is_some() {
-                        Substitute(&input_types, &errors).visit_type_mut(&mut ty);
+                        Substitute(&input_types, &errors, None).visit_type_mut(&mut ty);
                     }
                     (name.clone(), ty)
                 })
@@ -444,15 +528,17 @@ impl TypeVariants {
                     {
                         if !alternative.operation.is_empty() {
                             let mut conversion = alternative.conversion(&argument.pat)?;
-                            Substitute(&input_types, &errors).visit_stmt_mut(&mut conversion);
+                            Substitute(&input_types, &errors, None).visit_stmt_mut(&mut conversion);
                             conversions.push(conversion);
                         }
                     }
-                    Substitute(&input_types, &errors).visit_type_mut(&mut argument.ty);
+                    Substitute(&input_types, &errors, None).visit_pat_mut(&mut argument.pat);
+                    Substitute(&input_types, &errors, None).visit_type_mut(&mut argument.ty);
                     for attr in &mut argument.attrs {
                         if attr.path().is_ident("default") {
                             let mut assign: crate::fn_struct::Assign = attr.parse_args()?;
-                            Substitute(&input_types, &errors).visit_expr_mut(&mut assign.right);
+                            Substitute(&input_types, &errors, None)
+                                .visit_expr_mut(&mut assign.right);
                             if let syn::Meta::List(list) = &mut attr.meta {
                                 list.tokens = assign.into_token_stream();
                             }
@@ -479,8 +565,27 @@ impl TypeVariants {
                 }
                 function.sig.generics.params.push(parameter);
             }
-            let mut substitute = Substitute(&body_types, &errors);
-            Substitute(&input_types, &errors).visit_generics_mut(&mut function.sig.generics);
+            if let Some(clause) = &mut function.sig.generics.where_clause {
+                clause.predicates = std::mem::take(&mut clause.predicates)
+                    .into_iter()
+                    .filter_map(|mut predicate| {
+                        if let syn::WherePredicate::Type(bound) = &mut predicate {
+                            if type_name(&bound.bounded_ty).is_some_and(|name| selected.contains_key(name)) {
+                                bound.bounds = std::mem::take(&mut bound.bounds)
+                                    .into_iter()
+                                    .filter(|bound| !matches!(bound, syn::TypeParamBound::Trait(trait_bound) if trait_bound.maybe.is_some()))
+                                    .collect();
+                                if bound.bounds.is_empty() {
+                                    return None;
+                                }
+                            }
+                        }
+                        Some(predicate)
+                    })
+                    .collect();
+            }
+            let mut substitute = Substitute(&body_types, &errors, None);
+            Substitute(&input_types, &errors, None).visit_generics_mut(&mut function.sig.generics);
             substitute.visit_return_type_mut(&mut function.sig.output);
             substitute.visit_block_mut(&mut function.block);
             conversions.append(&mut function.block.stmts);
@@ -506,15 +611,15 @@ mod tests {
         ]);
         let errors = RefCell::new(None);
         let mut ty: Type = parse_quote!(T::Associated<U>);
-        Substitute(&types, &errors).visit_type_mut(&mut ty);
+        Substitute(&types, &errors, None).visit_type_mut(&mut ty);
         assert!(errors.borrow_mut().take().is_some());
 
         let mut ty: Type = parse_quote!(<T as Trait<U>>::Associated);
-        Substitute(&types, &errors).visit_type_mut(&mut ty);
+        Substitute(&types, &errors, None).visit_type_mut(&mut ty);
         assert_eq!(ty, parse_quote!(<Vec<u8> as Trait<u16>>::Associated));
 
         let mut ty: Type = parse_quote!(module::T::Associated);
-        Substitute(&types, &errors).visit_type_mut(&mut ty);
+        Substitute(&types, &errors, None).visit_type_mut(&mut ty);
         assert_eq!(ty, parse_quote!(module::T::Associated));
     }
 }

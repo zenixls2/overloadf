@@ -360,6 +360,9 @@ Placeholders in expression arguments to common macros such as `vec!` and
 expressions outside the macro. Local type declarations and explicit imports
 shadow placeholders within their block.
 
+Type alternatives can reference other placeholders, such as
+`#[overload(T: Vec<U>, U: u8 | u16)]`. Cyclic mappings are rejected.
+
 Lists with different non-singleton lengths are rejected. Raw pointer types
 must use Rust's `*const` or `*mut` syntax, and their dereferencing requires
 an unsafe context.
