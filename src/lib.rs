@@ -301,6 +301,60 @@
 //! assert_eq!(xdd(4_i32, 7_u8), 35_u64);
 //! assert_eq!(xdd(3_u8), 30_u64);
 //! ```
+//!
+//! ## Multiple types in one definition
+//!
+//! Use `|` to list alternative types for a placeholder. Lists are paired by
+//! position, and a singleton list is reused for every overload.
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//!
+//! #[overload(T: u64 | u8)]
+//! fn triple(number: T) -> T { number * 3 }
+//!
+//! #[overload(T: u64 | &u64, V: u64)]
+//! fn triple_owned(number: T) -> V { number * 3 }
+//!
+//! assert_eq!(triple(2_u64), 6_u64);
+//! assert_eq!(triple(2_u8), 6_u8);
+//! assert_eq!(triple_owned(2_u64), 6);
+//! assert_eq!(triple_owned(&2_u64), 6);
+//!
+//! #[overload(T: u8 | u16, V: u32 | u64)]
+//! fn paired(value: T, offset: V, #[default(= 1)] scale: V) -> V {
+//!     (value as V + offset) * scale
+//! }
+//! assert_eq!(paired(2_u8, 3_u32), 5_u32);
+//! assert_eq!(paired(2_u16, 3_u64, 2_u64), 10_u64);
+//! ```
+//!
+//! A conversion following `->` shadows each named argument of that placeholder
+//! before the function body runs. Prefix operators such as `*` and suffix
+//! expressions such as `.clone()` are supported. For references, dereferencing
+//! or cloning also substitutes the referenced type for the return placeholder.
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//!
+//! #[overload(T: u64 | &u8 -> * | &String -> .clone())]
+//! fn owned(value: T) -> T { value }
+//!
+//! assert_eq!(owned(5_u64), 5_u64);
+//! assert_eq!(owned(&5_u8), 5_u8);
+//! assert_eq!(owned(&String::from("hello")), String::from("hello"));
+//! ```
+//!
+//! Lists with different non-singleton lengths are rejected.
+//!
+//! ```compile_fail
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! #[overload(T: u8 | u16, V: u8 | u16 | u32)]
+//! fn invalid(a: T, b: V) {}
+//! ```
 
 pub extern crate overloadf_derive;
 pub use overloadf_derive::overload;

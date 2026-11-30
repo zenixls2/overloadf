@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use syn::parse;
-use syn::parse::Parser;
 use syn::spanned::Spanned;
 mod fn_struct;
 mod input_iter;
+mod type_variants;
 
 static NAMINGS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static TRAIT_IDENTS: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
@@ -336,11 +336,25 @@ fn sig_normalize(sig: &syn::Signature) -> String {
     sig.into_token_stream().to_string()
 }
 
+fn receiver_type(receiver: &syn::Receiver, tp: &syn::Type) -> proc_macro2::TokenStream {
+    match &receiver.kind {
+        syn::ReceiverKind::Value => quote!(#tp),
+        syn::ReceiverKind::Reference(_, lifetime, mutability) => {
+            quote!(& #lifetime #mutability #tp)
+        }
+        syn::ReceiverKind::Typed(_, ty) => {
+            let ty: syn::Type = replace_self(ty, tp).unwrap();
+            quote!(#ty)
+        }
+        _ => quote!(#tp),
+    }
+}
+
 fn impl_method_to_non_trait(tp: &syn::Type, ast: &syn::ImplItemFn) -> proc_macro2::TokenStream {
     let span = ast.span().unstable();
     let (impl_generics, _ty_generics, where_clause) = &ast.sig.generics.split_for_impl();
     let attrs = &ast.attrs;
-    let unsafety = &ast.sig.unsafety;
+    let unsafety = matches!(ast.sig.safety, syn::Safety::Unsafe(_));
     let asyncness = &ast.sig.asyncness;
     let ident = ast.sig.ident.clone().into_token_stream().to_string();
     let tp_str = tp.into_token_stream().to_string().replace(' ', "_");
@@ -358,22 +372,17 @@ fn impl_method_to_non_trait(tp: &syn::Type, ast: &syn::ImplItemFn) -> proc_macro
                 param_assign.push(Box::leak(itp.pat.clone()).clone());
             }
             syn::FnArg::Receiver(r) => {
-                let ty = match (r.reference.as_ref(), r.mutability.as_ref()) {
-                    (Some(_), Some(_)) => quote!(&mut #tp),
-                    (Some(_), None) => quote!(&#tp),
-                    (None, Some(_)) => quote!(mut #tp),
-                    (None, None) => quote!(#tp),
-                };
+                let ty = receiver_type(r, tp);
                 let id: syn::Ident = syn::parse_str("__self").unwrap();
                 let pid = syn::PatIdent {
                     attrs: vec![],
                     by_ref: None,
-                    mutability: None,
+                    mutability: r.mutability,
                     ident: id,
                     subpat: None,
                 };
                 input_types.push(syn::parse_str(&ty.to_string()).unwrap());
-                param_assign.push(pid.into());
+                param_assign.push(syn::Pat::Ident(pid));
             }
         }
     }
@@ -382,7 +391,7 @@ fn impl_method_to_non_trait(tp: &syn::Type, ast: &syn::ImplItemFn) -> proc_macro
     let param_assign = quotation_expand!(param_assign);
     let input_types = quotation_expand!(input_types);
     let block;
-    if unsafety.is_some() {
+    if unsafety {
         span.warning(
             "unsafe fn is not supported. ".to_owned()
                 + "Will wrap in a unsafe block to make function safe.",
@@ -442,7 +451,7 @@ fn trait_method_to_fn_trait(
     if let Some(block) = &ast.default {
         let (impl_generics, _ty_generics, where_clause) = ast.sig.generics.split_for_impl();
         let attrs = &ast.attrs;
-        let unsafety = &ast.sig.unsafety;
+        let unsafety = matches!(ast.sig.safety, syn::Safety::Unsafe(_));
         let asyncness = &ast.sig.asyncness;
         let ident = ast.sig.ident.clone();
         let shared_type = format_ident!("Overloader_{}_{}", tt, ident);
@@ -469,22 +478,17 @@ fn trait_method_to_fn_trait(
                     param_assign.push(Box::leak(itp.pat.clone()).clone());
                 }
                 syn::FnArg::Receiver(r) => {
-                    let ty = match (r.reference.as_ref(), r.mutability.as_ref()) {
-                        (Some(_), Some(_)) => quote!(&mut #tp),
-                        (Some(_), None) => quote!(&#tp),
-                        (None, Some(_)) => quote!(mut #tp),
-                        (None, None) => quote!(#tp),
-                    };
+                    let ty = receiver_type(r, tp);
                     let id: syn::Ident = syn::parse_str("__self").unwrap();
                     let pid = syn::PatIdent {
                         attrs: vec![],
                         by_ref: None,
-                        mutability: None,
+                        mutability: r.mutability,
                         ident: id,
                         subpat: None,
                     };
                     input_types.push(syn::parse_str(&ty.to_string()).unwrap());
-                    param_assign.push(pid.into());
+                    param_assign.push(syn::Pat::Ident(pid));
                 }
             }
         }
@@ -493,7 +497,7 @@ fn trait_method_to_fn_trait(
         let param_assign = quotation_expand!(param_assign);
         let input_types = quotation_expand!(input_types);
         let block;
-        if unsafety.is_some() {
+        if unsafety {
             span.warning(
                 "unsafe fn is not supported. ".to_owned()
                     + "Will wrap in a unsafe block to make function safe.",
@@ -561,7 +565,7 @@ fn impl_method_to_fn_trait(
     let span = ast.span().unstable();
     let (impl_generics, _ty_generics, where_clause) = ast.sig.generics.split_for_impl();
     let attrs = &ast.attrs;
-    let unsafety = &ast.sig.unsafety;
+    let unsafety = matches!(ast.sig.safety, syn::Safety::Unsafe(_));
     let asyncness = &ast.sig.asyncness;
     let ident = ast.sig.ident.clone();
     let shared_type = format_ident!("Overloader_{}_{}", tt, ident);
@@ -590,22 +594,17 @@ fn impl_method_to_fn_trait(
             }
             syn::FnArg::Receiver(r) => {
                 input_params.push(format_ident!("_{}", i));
-                let ty = match (r.reference.as_ref(), r.mutability.as_ref()) {
-                    (Some(_), Some(_)) => quote!(&mut #tp),
-                    (Some(_), None) => quote!(&#tp),
-                    (None, Some(_)) => quote!(mut #tp),
-                    (None, None) => quote!(#tp),
-                };
+                let ty = receiver_type(r, tp);
                 let id: syn::Ident = syn::parse_str("__self").unwrap();
                 let pid = syn::PatIdent {
                     attrs: vec![],
                     by_ref: None,
-                    mutability: None,
+                    mutability: r.mutability,
                     ident: id,
                     subpat: None,
                 };
                 input_types.push(syn::parse_str(&ty.to_string()).unwrap());
-                param_assign.push(pid.into());
+                param_assign.push(syn::Pat::Ident(pid));
             }
         }
     }
@@ -614,7 +613,7 @@ fn impl_method_to_fn_trait(
     let param_assign = quotation_expand!(param_assign);
     let input_types = quotation_expand!(input_types);
     let block;
-    if unsafety.is_some() {
+    if unsafety {
         span.warning(
             "unsafe fn is not supported. ".to_owned()
                 + "Will wrap in a unsafe block to make function safe.",
@@ -669,7 +668,7 @@ fn process_impl(mut item: syn::ItemImpl) -> TokenStream {
     let span = item.span().unstable();
     let mut generated = vec![];
     let mut items = vec![];
-    if let Some((_, path, _)) = item.trait_.clone() {
+    if let Some((path, _)) = item.trait_.clone() {
         // impl Trait for Struct {}
         if let Some(pathseg) = path.segments.first() {
             let ident = &pathseg.ident;
@@ -790,11 +789,11 @@ fn process_fn(ast: syn::ItemFn) -> TokenStream {
     let attrs = ast.attrs;
     let vis = ast.vis;
     let constness = ast.sig.constness;
-    let unsafety = ast.sig.unsafety;
+    let unsafety = matches!(ast.sig.safety, syn::Safety::Unsafe(_));
     let asyncness = ast.sig.asyncness;
     let ident = ast.sig.ident.clone();
     let inputs = ast.sig.inputs;
-    let mut output = match ast.sig.output {
+    let output = match ast.sig.output {
         syn::ReturnType::Default => quote!(()),
         syn::ReturnType::Type(_, t) => quote!(#t),
     };
@@ -845,10 +844,11 @@ fn process_fn(ast: syn::ItemFn) -> TokenStream {
     }
     let param_iter = param_variants(input_types, param_assign, default_values);
     for (input_types, param_assign, defaults) in param_iter {
+        let mut output = output.clone();
         let input_types = quotation_expand!(input_types);
         let param_assign = quotation_expand!(param_assign);
         let block;
-        if unsafety.is_some() {
+        if unsafety {
             span.warning(
                 "unsafe fn is not supported. ".to_owned()
                     + "Will wrap in a unsafe block to make function safe.",
@@ -910,19 +910,14 @@ fn process_fn(ast: syn::ItemFn) -> TokenStream {
 
 #[proc_macro_attribute]
 pub fn overload(attr: TokenStream, item: TokenStream) -> TokenStream {
-    //let args = syn::parse_macro_input!(attr as syn::Attribute);
-    // not used, currently specialization on Trait parameter is not well defined
-    let _default = if let Ok(parsed_args) = syn::Attribute::parse_outer.parse(attr) {
-        if !parsed_args.is_empty()
-            && parsed_args[0].clone().into_token_stream().to_string() == "default"
-        {
-            quote!(default)
-        } else {
-            quote!()
-        }
-    } else {
-        quote!()
-    };
+    if !attr.is_empty() && attr.to_string() != "default" {
+        let variants = syn::parse_macro_input!(attr as type_variants::TypeVariants);
+        let ast = syn::parse_macro_input!(item as syn::ItemFn);
+        return match variants.expand(ast) {
+            Ok(functions) => functions.into_iter().flat_map(process_fn).collect(),
+            Err(error) => error.into_compile_error().into(),
+        };
+    }
     if let Ok(ast) = parse::<syn::ItemTrait>(item.clone()) {
         return process_trait(ast);
     } else if let Ok(ast) = parse::<syn::ItemImpl>(item.clone()) {

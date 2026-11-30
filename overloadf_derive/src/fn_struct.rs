@@ -105,14 +105,13 @@ fn fn_arg_typed(input: ParseStream) -> Result<PatType> {
     }
 
     let id: syn::Ident = input.parse()?;
-    let pat: syn::Pat = syn::PatIdent {
+    let pat = syn::Pat::Ident(syn::PatIdent {
         attrs: vec![],
         by_ref: None,
         mutability: None,
         ident: id,
         subpat: None,
-    }
-    .into();
+    });
     let colon_token: syn::token::Colon = input.parse()?;
     let ty: syn::Type = match input.parse::<Option<Token![...]>>()? {
         Some(dot3) => syn::Type::Verbatim(variadic_to_tokens(&dot3)),

@@ -21,7 +21,7 @@ overloadf_derive = { path = "overloadf_derive", version = "0.1.8" }
 travis-ci = { repository = "zenixls2/overloadf" }
 
 [dev-dependencies]
-futures = "0.3.5"
+futures = "0.3.34"
 
 [package.metadata.doc.rs]
 all-features = true
