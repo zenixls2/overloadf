@@ -340,6 +340,19 @@ assert_eq!(owned(&5_u8), 5_u8);
 assert_eq!(owned(&String::from("hello")), String::from("hello"));
 ```
 
+Use `=> Type` to specify a conversion's result type explicitly, including
+when `.clone()` clones the reference rather than its referent:
+
+```rust
+#[overload(T: &'a str -> .clone() => &'a str)]
+fn borrowed<'a>(value: T) -> T { value }
+
+assert_eq!(borrowed("hello"), "hello");
+```
+
+For conversions that return borrowed values, specify the lifetime in the
+input and result types.
+
 Lists with different non-singleton lengths are rejected. Raw pointer types
 must use Rust's `*const` or `*mut` syntax, and their dereferencing requires
 an unsafe context.

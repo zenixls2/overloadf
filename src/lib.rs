@@ -373,6 +373,41 @@
 //! assert_eq!(owned(&String::from("hello")), String::from("hello"));
 //! ```
 //!
+//! Use `=> Type` after a conversion to specify its result type explicitly.
+//! For example, cloning a reference to a non-Clone value preserves the reference.
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//!
+//! #[overload(T: &'a str -> .clone() => &'a str)]
+//! fn borrowed<'a>(value: T) -> T { value }
+//! assert_eq!(borrowed("hello"), "hello");
+//!
+//! struct Value;
+//! impl Value {
+//!     fn convert<A: Default, B: Default>(self) -> (A, B) {
+//!         (A::default(), B::default())
+//!     }
+//! }
+//! #[overload(T: Value -> .convert::<u8, u16>() => (u8, u16) | (u8, u16))]
+//! fn converted(value: T) -> T { value }
+//! assert_eq!(converted(Value), (0, 0));
+//! assert_eq!(converted((1_u8, 2_u16)), (1, 2));
+//! ```
+//!
+//! ```
+//! #![feature(fn_traits, unboxed_closures)]
+//! use overloadf::*;
+//! #[overload(T: u8 | u16)]
+//! fn with_default(value: T, #[default(= 0 as T)] offset: T) -> T {
+//!     fn identity<T>(x: T) -> T { x }
+//!     identity(value + offset)
+//! }
+//! assert_eq!(with_default(4_u8), 4_u8);
+//! assert_eq!(with_default(4_u16, 3_u16), 7_u16);
+//! ```
+//!
 //! Lists with different non-singleton lengths are rejected.
 //!
 //! ```compile_fail

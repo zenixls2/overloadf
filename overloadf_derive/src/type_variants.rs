@@ -1,4 +1,5 @@
 use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use std::collections::HashMap;
 use syn::parse::{Parse, ParseStream, Result};
 use syn::visit_mut::{self, VisitMut};
@@ -7,6 +8,30 @@ use syn::{Ident, ItemFn, Type};
 struct Alternative {
     ty: Type,
     operation: TokenStream,
+    result_type: Option<Type>,
+}
+
+fn parse_operation(input: ParseStream) -> Result<TokenStream> {
+    let mut operation = TokenStream::new();
+    while !input.is_empty()
+        && !input.peek(Token![|])
+        && !input.peek(Token![,])
+        && !input.peek(Token![=>])
+    {
+        let turbofish = input.fork();
+        if turbofish.parse::<Token![::]>().is_ok() && turbofish.peek(Token![<]) {
+            input.parse::<Token![::]>()?.to_tokens(&mut operation);
+            input
+                .parse::<syn::AngleBracketedGenericArguments>()?
+                .to_tokens(&mut operation);
+        } else {
+            operation.extend(std::iter::once(input.parse::<TokenTree>()?));
+        }
+    }
+    if operation.is_empty() {
+        return Err(input.error("expected an overload argument conversion"));
+    }
+    Ok(operation)
 }
 
 pub struct TypeVariants(Vec<(Ident, Vec<Alternative>)>);
@@ -24,16 +49,20 @@ impl Parse for TypeVariants {
             loop {
                 let ty = input.parse()?;
                 let mut operation = TokenStream::new();
+                let mut result_type = None;
                 if input.peek(Token![->]) {
                     input.parse::<Token![->]>()?;
-                    while !input.is_empty() && !input.peek(Token![|]) && !input.peek(Token![,]) {
-                        operation.extend(std::iter::once(input.parse::<TokenTree>()?));
-                    }
-                    if operation.is_empty() {
-                        return Err(input.error("expected an overload argument conversion"));
+                    operation = parse_operation(input)?;
+                    if input.peek(Token![=>]) {
+                        input.parse::<Token![=>]>()?;
+                        result_type = Some(input.parse()?);
                     }
                 }
-                alternatives.push(Alternative { ty, operation });
+                alternatives.push(Alternative {
+                    ty,
+                    operation,
+                    result_type,
+                });
                 if !input.peek(Token![|]) {
                     break;
                 }
@@ -74,6 +103,17 @@ fn type_name(ty: &Type) -> Option<&Ident> {
 struct Substitute<'a>(&'a HashMap<Ident, Type>);
 
 impl Substitute<'_> {
+    fn excluding(&self, generics: &syn::Generics) -> HashMap<Ident, Type> {
+        let mut types = self.0.clone();
+        for param in generics.type_params() {
+            types.remove(&param.ident);
+        }
+        for param in generics.const_params() {
+            types.remove(&param.ident);
+        }
+        types
+    }
+
     fn qualify_path(&self, qself: &mut Option<syn::QSelf>, path: &mut syn::Path) {
         if qself.is_some() || path.leading_colon.is_some() || path.segments.len() < 2 {
             return;
@@ -98,6 +138,53 @@ impl Substitute<'_> {
 }
 
 impl VisitMut for Substitute<'_> {
+    fn visit_item_mut(&mut self, item: &mut syn::Item) {
+        let generics = match item {
+            syn::Item::Fn(item) => &item.sig.generics,
+            syn::Item::Struct(item) => &item.generics,
+            syn::Item::Enum(item) => &item.generics,
+            syn::Item::Union(item) => &item.generics,
+            syn::Item::Type(item) => &item.generics,
+            syn::Item::Trait(item) => &item.generics,
+            syn::Item::TraitAlias(item) => &item.generics,
+            syn::Item::Impl(item) => &item.generics,
+            syn::Item::Const(item) => &item.generics,
+            _ => return visit_mut::visit_item_mut(self, item),
+        };
+        let types = self.excluding(generics);
+        visit_mut::visit_item_mut(&mut Substitute(&types), item);
+    }
+
+    fn visit_impl_item_fn_mut(&mut self, item: &mut syn::ImplItemFn) {
+        let types = self.excluding(&item.sig.generics);
+        visit_mut::visit_impl_item_fn_mut(&mut Substitute(&types), item);
+    }
+
+    fn visit_trait_item_fn_mut(&mut self, item: &mut syn::TraitItemFn) {
+        let types = self.excluding(&item.sig.generics);
+        visit_mut::visit_trait_item_fn_mut(&mut Substitute(&types), item);
+    }
+
+    fn visit_impl_item_type_mut(&mut self, item: &mut syn::ImplItemType) {
+        let types = self.excluding(&item.generics);
+        visit_mut::visit_impl_item_type_mut(&mut Substitute(&types), item);
+    }
+
+    fn visit_trait_item_type_mut(&mut self, item: &mut syn::TraitItemType) {
+        let types = self.excluding(&item.generics);
+        visit_mut::visit_trait_item_type_mut(&mut Substitute(&types), item);
+    }
+
+    fn visit_impl_item_const_mut(&mut self, item: &mut syn::ImplItemConst) {
+        let types = self.excluding(&item.generics);
+        visit_mut::visit_impl_item_const_mut(&mut Substitute(&types), item);
+    }
+
+    fn visit_trait_item_const_mut(&mut self, item: &mut syn::TraitItemConst) {
+        let types = self.excluding(&item.generics);
+        visit_mut::visit_trait_item_const_mut(&mut Substitute(&types), item);
+    }
+
     fn visit_type_mut(&mut self, ty: &mut Type) {
         if let Some(replacement) = type_name(ty).and_then(|name| self.0.get(name)) {
             *ty = replacement.clone();
@@ -119,6 +206,9 @@ impl VisitMut for Substitute<'_> {
 
 impl Alternative {
     fn body_type(&self) -> Type {
+        if let Some(ty) = &self.result_type {
+            return ty.clone();
+        }
         let mut ty = self.ty.clone();
         let operation = self.operation.to_string();
         let tokens: Vec<_> = self.operation.clone().into_iter().collect();
@@ -164,6 +254,9 @@ impl Alternative {
             quote!(#operation #name)
         };
         let expression: syn::Expr = syn::parse2(expression)?;
+        if let Some(ty) = &self.result_type {
+            return Ok(parse_quote!(let #binding: #ty = #expression;));
+        }
         Ok(parse_quote!(let #binding = #expression;))
     }
 }
@@ -208,6 +301,15 @@ impl TypeVariants {
                         }
                     }
                     Substitute(&input_types).visit_type_mut(&mut argument.ty);
+                    for attr in &mut argument.attrs {
+                        if attr.path().is_ident("default") {
+                            let mut assign: crate::fn_struct::Assign = attr.parse_args()?;
+                            Substitute(&input_types).visit_expr_mut(&mut assign.right);
+                            if let syn::Meta::List(list) = &mut attr.meta {
+                                list.tokens = assign.into_token_stream();
+                            }
+                        }
+                    }
                 }
             }
             let parameters = std::mem::take(&mut function.sig.generics.params);
