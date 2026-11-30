@@ -301,6 +301,7 @@
 //! assert_eq!(xdd(4_i32, 7_u8), 35_u64);
 //! assert_eq!(xdd(3_u8), 30_u64);
 //! ```
+// cargo-readme stops here; the template contains a condensed version of the examples below.
 //!
 //! ## Multiple types in one definition
 //!
